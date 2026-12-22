@@ -1145,3 +1145,20 @@ class UserViewSet(
                 )
             }
         )
+
+    @extend_schema(responses={200: UserSerializer(many=True)})
+    @action(detail=False, methods=["GET"])
+    def inactive(self, request: Request) -> Response:
+        """List users who have not logged in for more than 90 days.
+
+        Users who have never logged in are included once their account was created more
+        than 90 days ago."""
+        cutoff = now() - timedelta(days=90)
+        queryset = self.filter_queryset(self.get_queryset()).filter(
+            Q(last_login__lt=cutoff) | Q(last_login__isnull=True, date_joined__lt=cutoff)
+        )
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            serializer = self.get_serializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+        return Response(self.get_serializer(queryset, many=True).data)

@@ -658,6 +658,29 @@ class TestUsersAPI(APITestCase):
         )
         self.assertJSONEqual(response.content.decode(), {"paths": expected})
 
+    def test_inactive(self):
+        """Test inactive users (no login for more than 90 days)"""
+        stale_login = create_test_user()
+        User.objects.filter(pk=stale_login.pk).update(last_login=now() - timedelta(days=91))
+        recent_login = create_test_user()
+        User.objects.filter(pk=recent_login.pk).update(last_login=now() - timedelta(days=10))
+        never_logged_in_old = create_test_user()
+        User.objects.filter(pk=never_logged_in_old.pk).update(
+            last_login=None, date_joined=now() - timedelta(days=91)
+        )
+        never_logged_in_new = create_test_user()
+        User.objects.filter(pk=never_logged_in_new.pk).update(last_login=None)
+
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("authentik_api:user-inactive"))
+        self.assertEqual(response.status_code, 200)
+        pks = [r["pk"] for r in loads(response.content)["results"]]
+        self.assertIn(stale_login.pk, pks)
+        self.assertIn(never_logged_in_old.pk, pks)
+        self.assertNotIn(recent_login.pk, pks)
+        self.assertNotIn(never_logged_in_new.pk, pks)
+        self.assertNotIn(self.admin.pk, pks)
+
     def test_path_startswith(self):
         """Test path_startswith, which must not match sibling paths sharing a prefix"""
         root = generate_id(20)

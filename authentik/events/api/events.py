@@ -84,6 +84,13 @@ class EventTopPerUserSerializer(PassiveSerializer):
     unique_users = IntegerField()
 
 
+class EventApplicationUsersSerializer(PassiveSerializer):
+    """Number of distinct users that logged in through an application"""
+
+    application_pk = CharField()
+    unique_users = IntegerField()
+
+
 class EventsFilter(django_filters.FilterSet):
     """Filter for events"""
 
@@ -285,6 +292,37 @@ class EventViewSet(
                 for application, count, users in cursor.fetchall()
             ]
         return Response(EventTopPerUserSerializer(instance=events, many=True).data)
+
+    @extend_schema(responses={200: EventApplicationUsersSerializer(many=True)})
+    @action(detail=False, methods=["GET"], pagination_class=None)
+    def unique_users_per_application(self, request: Request) -> Response:
+        """Get the number of distinct users that logged in through each application
+        in the last 30 days"""
+        application = KeyTransform("authorized_application", "context")
+        data = (
+            self.filter_queryset(self.get_queryset())
+            .filter(
+                action=EventAction.AUTHORIZE_APPLICATION,
+                created__gte=now() - timedelta(days=30),
+            )
+            .exclude(context__authorized_application=None)
+            .values(application_pk=KeyTextTransform("pk", application))
+            .annotate(unique_users=Count(KeyTextTransform("pk", "user"), distinct=True))
+            .order_by("-unique_users", "application_pk")
+        )
+        return Response(
+            EventApplicationUsersSerializer(
+                instance=[
+                    {
+                        "application_pk": row["application_pk"],
+                        "unique_users": row["unique_users"],
+                    }
+                    for row in data
+                    if row["application_pk"] is not None
+                ],
+                many=True,
+            ).data
+        )
 
     @extend_schema(
         responses={200: EventVolumeSerializer(many=True)},

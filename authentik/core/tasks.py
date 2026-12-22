@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+from django.db.models import Exists, OuterRef, Q
 from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from django_channels_postgres.models import GroupChannel, Message
@@ -13,7 +14,9 @@ from structlog.stdlib import get_logger
 from authentik.core.models import (
     USER_ATTRIBUTE_EXPIRES,
     USER_ATTRIBUTE_GENERATED,
+    Token,
     User,
+    UserTypes,
 )
 from authentik.lib.models import ExpiringModel
 from authentik.lib.sync.models import Sync
@@ -67,6 +70,24 @@ def clean_expired_models():
             LOGGER.debug("Expired models", model=cls, amount=amount)
     if errors:
         raise errors[0]
+
+
+@actor(description=_("Deactivate service accounts whose tokens have all expired."))
+def deactivate_expired_service_accounts():
+    self = CurrentTask.get_task()
+    tokens = Token.objects.including_expired().filter(user=OuterRef("pk"))
+    # A token is valid if it never expires, or has not reached its expiry yet
+    valid_tokens = tokens.filter(Q(expiring=False) | Q(expires__gt=now()) | Q(expires=None))
+    users = User.objects.filter(is_active=True, type=UserTypes.SERVICE_ACCOUNT).filter(
+        Exists(tokens), ~Exists(valid_tokens)
+    )
+    deactivated = 0
+    for user in chunked_queryset(users):
+        user.is_active = False
+        user.save(update_fields=["is_active"])
+        LOGGER.info("Deactivated service account with only expired tokens", user=user)
+        deactivated += 1
+    self.info(f"Deactivated {deactivated} service accounts.")
 
 
 @actor(description=_("Remove temporary users created by SAML Sources."))

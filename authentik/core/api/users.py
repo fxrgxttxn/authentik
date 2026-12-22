@@ -714,6 +714,28 @@ class UserViewSet(
         return super().list(request, *args, **kwargs)
 
     @extend_schema(
+        responses={200: UserSerializer(many=True)},
+        parameters=[
+            OpenApiParameter("include_groups", bool, default=True),
+            OpenApiParameter("include_roles", bool, default=True),
+        ],
+    )
+    @action(detail=False, methods=["GET"])
+    def inactive(self, request: Request) -> Response:
+        """List users who have not logged in for more than 90 days. Users that never logged in
+        are included when they were created more than 90 days ago."""
+        cutoff = now() - timedelta(days=90)
+        queryset = self.filter_queryset(
+            self.get_queryset().filter(
+                Q(last_login__lt=cutoff) | Q(last_login__isnull=True, date_joined__lt=cutoff)
+            )
+        )
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            return self.get_paginated_response(self.get_serializer(page, many=True).data)
+        return Response(self.get_serializer(queryset, many=True).data)
+
+    @extend_schema(
         parameters=[OpenApiParameter("next", str, required=False)],
         request=UserSwitchSerializer,
         responses={200: UserSwitchResponseSerializer},

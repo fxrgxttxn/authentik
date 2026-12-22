@@ -10,7 +10,11 @@ from authentik.lib.config import CONFIG
 from authentik.lib.tracing import TRACER_DEFER_POSTFORK_ENV_VAR, setup_post_fork, setup_pre_fork
 from authentik.tasks.schedules.common import ScheduleSpec
 lazy from authentik.core.models import Source
-lazy from authentik.core.tasks import clean_expired_models, clean_temporary_users
+lazy from authentik.core.tasks import (
+    clean_expired_models,
+    clean_temporary_users,
+    deactivate_expired_service_accounts,
+)
 
 
 class Setup(Flag[bool], key="setup"):
@@ -69,5 +73,9 @@ class AuthentikCoreConfig(ManagedAppConfig):
             ScheduleSpec(
                 actor=clean_temporary_users,
                 crontab="9-59/5 * * * *",
+            ),
+            ScheduleSpec(
+                actor=deactivate_expired_service_accounts,
+                crontab="* * * * *",
             ),
         ]

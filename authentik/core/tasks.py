@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+from django.db.models import Exists, OuterRef, Q
 from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from django_channels_postgres.models import GroupChannel, Message
@@ -13,7 +14,9 @@ from structlog.stdlib import get_logger
 from authentik.core.models import (
     USER_ATTRIBUTE_EXPIRES,
     USER_ATTRIBUTE_GENERATED,
+    Token,
     User,
+    UserTypes,
 )
 from authentik.lib.models import ExpiringModel
 from authentik.lib.sync.models import Sync
@@ -85,3 +88,35 @@ def clean_temporary_users():
             user.delete()
             deleted_users += 1
     self.info(f"Successfully deleted {deleted_users} users.")
+
+
+@actor(description=_("Deactivate service accounts whose tokens have all expired."))
+def deactivate_expired_service_accounts():
+    """Deactivate active user-created service accounts that have at least one expired
+    token and no token that is still valid.
+
+    clean_expired_models deletes or rotates expired tokens, which hides them from this check,
+    so this task is scheduled every minute to see expiries before that cleanup runs. An
+    expired token can still be removed unseen if the cleanup runs before the next run."""
+    self = CurrentTask.get_task()
+    current = now()
+    expired_tokens = Token.objects.including_expired().filter(
+        Q(expiring=True) & (Q(expires__lte=current) | Q(expires=None))
+    )
+    live_tokens = Token.objects.including_expired().filter(
+        Q(expiring=False) | Q(expires__gt=current)
+    )
+    # Accounts without any token are left alone, they may authenticate with a password
+    accounts = (
+        User.objects.filter(type=UserTypes.SERVICE_ACCOUNT, is_active=True)
+        .filter(Exists(expired_tokens.filter(user=OuterRef("pk"))))
+        .exclude(Exists(live_tokens.filter(user=OuterRef("pk"))))
+    )
+    deactivated = 0
+    for user in chunked_queryset(accounts):
+        user.is_active = False
+        # save() rather than update() so the post_save handler deletes the user's sessions
+        user.save(update_fields=["is_active"])
+        LOGGER.info("Deactivated service account with expired tokens", user=user.username)
+        deactivated += 1
+    self.info(f"Deactivated {deactivated} service accounts.")

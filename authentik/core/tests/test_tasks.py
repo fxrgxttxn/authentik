@@ -22,10 +22,12 @@ from authentik.core.models import (
     Token,
     TokenIntents,
     User,
+    UserTypes,
 )
 from authentik.core.tasks import (
     clean_expired_models,
     clean_temporary_users,
+    deactivate_expired_service_accounts,
 )
 from authentik.core.tests.utils import create_test_admin_user
 from authentik.events.models import Event, EventAction
@@ -179,3 +181,55 @@ class TestTasks(APITestCase):
         )
         clean_temporary_users.send()
         self.assertFalse(User.objects.filter(username=username))
+
+    def _service_account(self, name: str, **kwargs) -> User:
+        return User.objects.create(username=name, type=UserTypes.SERVICE_ACCOUNT, **kwargs)
+
+    def _token(self, user: User, expires, **kwargs) -> Token:
+        return Token.objects.create(
+            identifier=generate_id(),
+            user=user,
+            intent=TokenIntents.INTENT_APP_PASSWORD,
+            expires=expires,
+            **kwargs,
+        )
+
+    def test_deactivate_service_account_expired(self):
+        """A service account whose only token has expired is deactivated"""
+        account = self._service_account("sa-expired")
+        self._token(account, now() - timedelta(hours=1))
+        deactivate_expired_service_accounts.send()
+        account.refresh_from_db()
+        self.assertFalse(account.is_active)
+
+    def test_deactivate_service_account_one_live_token(self):
+        """A service account with any token still valid stays active"""
+        account = self._service_account("sa-mixed")
+        self._token(account, now() - timedelta(hours=1))
+        self._token(account, now() + timedelta(hours=1))
+        deactivate_expired_service_accounts.send()
+        account.refresh_from_db()
+        self.assertTrue(account.is_active)
+
+    def test_deactivate_service_account_non_expiring_token(self):
+        """A non-expiring token counts as live, even with a past expiry date"""
+        account = self._service_account("sa-non-expiring")
+        self._token(account, now() - timedelta(hours=1), expiring=False)
+        deactivate_expired_service_accounts.send()
+        account.refresh_from_db()
+        self.assertTrue(account.is_active)
+
+    def test_deactivate_service_account_no_tokens(self):
+        """A service account without any token is not deactivated"""
+        account = self._service_account("sa-no-tokens")
+        deactivate_expired_service_accounts.send()
+        account.refresh_from_db()
+        self.assertTrue(account.is_active)
+
+    def test_deactivate_service_account_other_user_types(self):
+        """Users which are not service accounts are not deactivated"""
+        user = User.objects.create(username="expired-user-token", type=UserTypes.INTERNAL)
+        self._token(user, now() - timedelta(hours=1))
+        deactivate_expired_service_accounts.send()
+        user.refresh_from_db()
+        self.assertTrue(user.is_active)

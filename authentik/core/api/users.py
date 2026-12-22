@@ -1,5 +1,6 @@
 """User API Views"""
 
+import csv
 from datetime import timedelta
 from typing import Any
 
@@ -1115,6 +1116,48 @@ class UserViewSet(
         impersonation_changed.send(sender=self.__class__, session_key=request.session.session_key)
 
         return Response(status=204)
+
+    @extend_schema(
+        responses={(200, "text/csv"): OpenApiTypes.BINARY},
+        parameters=[
+            OpenApiParameter(
+                name="search",
+                location=OpenApiParameter.QUERY,
+                type=OpenApiTypes.STR,
+            )
+        ],
+    )
+    @action(detail=False, methods=["GET"], pagination_class=None, url_path="export_csv")
+    def export_csv(self, request: Request) -> HttpResponse:
+        """Export users with their groups and last login date as CSV"""
+        queryset = (
+            self.filter_queryset(self.get_queryset())
+            .prefetch_related(Prefetch("groups", queryset=Group.objects.all().only("name")))
+            .order_by("username")
+        )
+
+        def sanitize(value: str) -> str:
+            # Prevent CSV/formula injection when opened in spreadsheet software
+            if value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return f"'{value}"
+            return value
+
+        response = HttpResponse(content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = 'attachment; filename="authentik-users.csv"'
+        writer = csv.writer(response)
+        writer.writerow(["username", "name", "email", "is_active", "groups", "last_login"])
+        for user in queryset:
+            writer.writerow(
+                [
+                    sanitize(user.username),
+                    sanitize(user.name),
+                    sanitize(user.email),
+                    user.is_active,
+                    sanitize(", ".join(sorted(group.name for group in user.groups.all()))),
+                    user.last_login.isoformat() if user.last_login else "",
+                ]
+            )
+        return response
 
     @extend_schema(
         responses={

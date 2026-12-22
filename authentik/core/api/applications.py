@@ -2,12 +2,15 @@
 
 from collections.abc import Iterator
 from copy import copy
+from datetime import timedelta
 
 from django.core.cache import cache
-from django.db.models import Case, Prefetch, QuerySet
+from django.db.models import Case, Count, Prefetch, QuerySet
 from django.db.models.expressions import When
+from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.manager import BaseManager
 from django.shortcuts import get_object_or_404
+from django.utils.timezone import now
 from django.utils.translation import gettext as _
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.types import OpenApiTypes
@@ -15,7 +18,13 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema
 from guardian.shortcuts import get_objects_for_user
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
-from rest_framework.fields import CharField, ReadOnlyField, SerializerMethodField
+from rest_framework.fields import (
+    CharField,
+    IntegerField,
+    ReadOnlyField,
+    SerializerMethodField,
+    UUIDField,
+)
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import ListSerializer
@@ -31,10 +40,11 @@ from authentik.blueprints.v1.importer import SERIALIZER_CONTEXT_BLUEPRINT
 from authentik.core.api.providers import ProviderSerializer
 from authentik.core.api.used_by import UsedByMixin
 from authentik.core.api.users import UserSerializer
-from authentik.core.api.utils import ModelSerializer, ThemedUrlsSerializer
+from authentik.core.api.utils import ModelSerializer, PassiveSerializer, ThemedUrlsSerializer
 from authentik.core.apps import AppAccessWithoutBindings
 from authentik.core.models import Application, Provider, User
 from authentik.events.logs import LogEventSerializer, capture_logs
+from authentik.events.models import Event, EventAction
 from authentik.lib.config import CONFIG
 from authentik.lib.utils.reflection import ConditionalInheritance
 from authentik.policies.api.exec import PolicyTestResultSerializer
@@ -148,6 +158,15 @@ class ApplicationSerializer(ModelSerializer):
             "pbm_uuid": {"read_only": True},
             "backchannel_providers": {"required": False},
         }
+
+
+class ApplicationUserCountSerializer(PassiveSerializer):
+    """Distinct users who logged in through an application in the last 30 days"""
+
+    pk = UUIDField()
+    name = CharField()
+    slug = CharField()
+    unique_users = IntegerField()
 
 
 class ApplicationViewSet(
@@ -377,3 +396,44 @@ class ApplicationViewSet(
 
         serializer = self.get_serializer(allowed_applications, many=True)
         return self.get_paginated_response(serializer.data)
+
+    @extend_schema(
+        responses={200: ApplicationUserCountSerializer(many=True)},
+        operation_id="core_applications_recent_users_list",
+    )
+    @action(
+        methods=["GET"],
+        detail=False,
+        url_path="@recent-users",
+        pagination_class=None,
+    )
+    def recent_users(self, request: Request) -> Response:
+        """Count the distinct users who logged in through each application in the last 30 days"""
+        # Authorization events name the application a login went through and the user who
+        # logged in. The distinct users of each application are counted by the database.
+        counts = dict(
+            Event.objects.filter(
+                action=EventAction.AUTHORIZE_APPLICATION,
+                created__gte=now() - timedelta(days=30),
+            )
+            .exclude(context__authorized_application=None)
+            .values(
+                application=KeyTextTransform(
+                    "pk", KeyTransform("authorized_application", "context")
+                ),
+            )
+            .annotate(users=Count(KeyTextTransform("pk", "user"), distinct=True))
+            .order_by()
+            .values_list("application", "users")
+        )
+        # Applications are stored in events by the hex form of their UUID
+        applications = (
+            self.filter_queryset(self.get_queryset())
+            .prefetch_related(None)
+            .values_list("pk", "name", "slug")
+        )
+        rows = [
+            {"pk": pk, "name": name, "slug": slug, "unique_users": counts.get(pk.hex, 0)}
+            for pk, name, slug in applications
+        ]
+        return Response(ApplicationUserCountSerializer(instance=rows, many=True).data)

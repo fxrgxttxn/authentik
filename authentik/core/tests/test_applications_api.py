@@ -1,11 +1,13 @@
 """Test Applications API"""
 
+from datetime import timedelta
 from json import loads
 from unittest.mock import patch
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from django.utils.timezone import now
 from rest_framework.response import Response
 from rest_framework.test import APITestCase
 
@@ -17,6 +19,7 @@ from authentik.core.tests.utils import (
     create_test_flow,
     create_test_user,
 )
+from authentik.events.models import Event, EventAction
 from authentik.flows.signals import delete_cache_prefix
 from authentik.lib.generators import generate_id
 from authentik.policies.dummy.models import DummyPolicy
@@ -527,3 +530,30 @@ class TestApplicationsAPI(APITestCase):
             response, large = self._get_queries(url, cached)
             self._assert_serialized(response.json()["results"], allowed)
             self.assertEqual(len(large), len(small[cached]))
+
+    def test_recent_users(self):
+        """@recent-users counts distinct users who were authorized for each application in the
+        last 30 days, and returns zero for applications without any."""
+        Application.objects.all().delete()
+        app = Application.objects.create(name="app", slug="app")
+        unused = Application.objects.create(name="unused", slug="unused")
+        user_a, user_b = create_test_user(), create_test_user()
+        for user in (user_a, user_a, user_b):
+            Event.new(EventAction.AUTHORIZE_APPLICATION, authorized_application=app).set_user(
+                user
+            ).save()
+        # Outside the 30 day window, so not counted
+        old = Event.new(EventAction.AUTHORIZE_APPLICATION, authorized_application=app).set_user(
+            create_test_user()
+        )
+        old.save()
+        Event.objects.filter(pk=old.pk).update(created=now() - timedelta(days=31))
+        # Not an authorization, so not counted
+        Event.new(EventAction.LOGIN, authorized_application=app).set_user(create_test_user()).save()
+
+        response = self.client.get(reverse("authentik_api:application-recent-users"))
+        self.assertEqual(response.status_code, 200)
+        counts = {row["slug"]: row["unique_users"] for row in response.json()}
+        self.assertEqual(counts[app.slug], 2)
+        self.assertEqual(counts[unused.slug], 0)
+        self.assertEqual(set(counts), {app.slug, unused.slug})
